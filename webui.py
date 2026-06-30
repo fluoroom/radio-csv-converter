@@ -2,19 +2,18 @@
 """
 Web UI for the radio CSV converter.
 
-Launches a local HTTP server, opens your browser, and lets you configure
-field mapping, forced values, and channel range interactively before converting.
-
 Usage:
-  python3 webui.py ftm150 vrn76 -i CLNFTM15000.csv -o output.csv
-  python3 webui.py vrn76  ftm150 -i group1.csv -o ftm_out.csv
-  python3 webui.py vrn76  ftm150 -i g1.csv g2.csv -o ftm_out.csv
-  python3 webui.py ftm150 vrn76 -i in.csv -o out.csv --no-browser --port 8080
-"""
+  python3 webui.py [--port 7373] [--no-browser]
 
+No file paths needed — files are uploaded from the browser and
+converted output is downloaded directly as CSV file(s).
+"""
 from __future__ import annotations
 import sys
+import os
 import json
+import base64
+import tempfile
 import argparse
 import threading
 import webbrowser
@@ -26,44 +25,108 @@ sys.path.insert(0, str(Path(__file__).parent))
 import radios
 from radios.base import RadioFormat
 
-# ── Global state (set during startup) ────────────────────────────────────────
+# ── Global state ──────────────────────────────────────────────────────────────
 
-SRC_FMT:      type[RadioFormat] = None
-DST_FMT:      type[RadioFormat] = None
-INPUT_FILES:  List[str] = []
-OUTPUT_FILE:  str = ""
-SRC_CHANNELS: List[Dict] = []
-SRC_SAMPLE:   Dict = {}    # first active channel row (raw values)
+_state: Dict = {
+    "src_fmt":       None,
+    "dst_fmt":       None,
+    "src_filenames": [],
+    "src_channels":  [],
+    "src_sample":    {},
+    "loaded":        False,
+}
 
 
-# ── API logic ─────────────────────────────────────────────────────────────────
+# ── API helpers ───────────────────────────────────────────────────────────────
 
-def get_info() -> Dict:
-    active = sum(1 for c in SRC_CHANNELS if not c.get("_empty"))
+def _fmt_info(cls) -> Dict:
     return {
-        "src_id":     SRC_FMT.FORMAT_ID,
-        "src_name":   SRC_FMT.FORMAT_NAME,
-        "dst_id":     DST_FMT.FORMAT_ID,
-        "dst_name":   DST_FMT.FORMAT_NAME,
-        "src_total":  len(SRC_CHANNELS),
-        "src_active": active,
-        "input":      ", ".join(INPUT_FILES),
-        "output":     OUTPUT_FILE,
-        "src_fields": [
+        "id":         cls.FORMAT_ID,
+        "name":       cls.FORMAT_NAME,
+        "multi_file": bool(cls.MULTI_FILE),
+        "fields": [
             {"name": f.name, "description": f.description,
              "default": str(f.default), "choices": f.choices or []}
-            for f in SRC_FMT.user_fields()
+            for f in cls.user_fields()
         ],
-        "dst_fields": [
-            {"name": f.name, "description": f.description,
-             "default": str(f.default), "choices": f.choices or []}
-            for f in DST_FMT.user_fields()
-        ],
-        "src_sample": SRC_SAMPLE,
     }
 
 
+def get_formats() -> List[Dict]:
+    return [
+        {"id": fid, "name": cls.FORMAT_NAME, "multi_file": bool(cls.MULTI_FILE)}
+        for fid, cls in sorted(radios.REGISTRY.items())
+    ]
+
+
+def get_info() -> Dict:
+    if not _state["loaded"]:
+        return {"loaded": False}
+    active = sum(1 for c in _state["src_channels"] if not c.get("_empty"))
+    return {
+        "loaded":        True,
+        "src":           _fmt_info(_state["src_fmt"]),
+        "dst":           _fmt_info(_state["dst_fmt"]),
+        "src_total":     len(_state["src_channels"]),
+        "src_active":    active,
+        "src_filenames": _state["src_filenames"],
+        "src_sample":    _state["src_sample"],
+    }
+
+
+def api_load(data: Dict) -> Dict:
+    """
+    Body: { src_id, dst_id, files: [{name, content_b64}] }
+    Writes uploaded content to temp files, parses, then cleans up.
+    """
+    src_id = data.get("src_id", "").strip()
+    dst_id = data.get("dst_id", "").strip()
+    files  = data.get("files", [])
+
+    if src_id not in radios.REGISTRY:
+        return {"ok": False, "error": f"Unknown source format: {src_id!r}"}
+    if dst_id not in radios.REGISTRY:
+        return {"ok": False, "error": f"Unknown destination format: {dst_id!r}"}
+    if not files:
+        return {"ok": False, "error": "No files provided."}
+
+    src_fmt = radios.REGISTRY[src_id]
+    dst_fmt = radios.REGISTRY[dst_id]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_paths = []
+        for f in files:
+            raw = base64.b64decode(f["content_b64"])
+            fp  = os.path.join(tmpdir, f["name"])
+            with open(fp, "wb") as fh:
+                fh.write(raw)
+            tmp_paths.append(fp)
+
+        if src_fmt.MULTI_FILE and len(tmp_paths) > 1:
+            channels = src_fmt.parse_groups(tmp_paths)
+        else:
+            channels = src_fmt.parse(tmp_paths[0])
+
+    sample: Dict = {}
+    for ch in channels:
+        if not ch.get("_empty"):
+            sample = {k: v for k, v in ch.items() if not k.startswith("_")}
+            break
+
+    _state.update({
+        "src_fmt":       src_fmt,
+        "dst_fmt":       dst_fmt,
+        "src_filenames": [f["name"] for f in files],
+        "src_channels":  channels,
+        "src_sample":    sample,
+        "loaded":        True,
+    })
+    return {"ok": True, **get_info()}
+
+
 def api_preview(data: Dict) -> Dict:
+    if not _state["loaded"]:
+        return {"ok": False, "error": "No file loaded."}
     from convert import convert_channels, parse_range
     forces      = {k: v for k, v in data.get("forces", {}).items() if v != ""}
     field_remap = data.get("field_remap", {})
@@ -72,56 +135,72 @@ def api_preview(data: Dict) -> Dict:
 
     ch_range: Optional[set] = None
     if range_str:
-        ch_range = parse_range(range_str, len(SRC_CHANNELS))
+        ch_range = parse_range(range_str, len(_state["src_channels"]))
 
-    dst = convert_channels(SRC_CHANNELS, SRC_FMT, DST_FMT,
+    src_fmt = _state["src_fmt"]
+    dst_fmt = _state["dst_fmt"]
+    dst = convert_channels(_state["src_channels"], src_fmt, dst_fmt,
                            forces, field_remap, ch_range)
     active = [c for c in dst if not c.get("_empty")][:limit]
-    dst_field_names = [f.name for f in DST_FMT.user_fields()]
-    rows = [{f: c.get(f, "") for f in dst_field_names} for c in active]
-    return {"ok": True, "rows": rows, "fields": dst_field_names}
+    dst_fields = [f.name for f in dst_fmt.user_fields()]
+    rows = [{f: c.get(f, "") for f in dst_fields} for c in active]
+    return {"ok": True, "rows": rows, "fields": dst_fields}
 
 
 def api_convert(data: Dict) -> Dict:
+    """
+    Converts and returns file content as base64 for browser download.
+    Response: { ok, active, files: [{name, content_b64}] }
+    """
+    if not _state["loaded"]:
+        return {"ok": False, "error": "No file loaded."}
     from convert import convert_channels, parse_range
     forces      = {k: v for k, v in data.get("forces", {}).items() if v != ""}
     field_remap = data.get("field_remap", {})
     range_str   = data.get("range", "").strip()
-    split_dir   = data.get("split_groups_dir", "").strip()
-    save_prof   = data.get("save_profile", "").strip()
 
     ch_range: Optional[set] = None
     if range_str:
-        ch_range = parse_range(range_str, len(SRC_CHANNELS))
+        ch_range = parse_range(range_str, len(_state["src_channels"]))
 
-    dst_channels = convert_channels(SRC_CHANNELS, SRC_FMT, DST_FMT,
+    src_fmt = _state["src_fmt"]
+    dst_fmt = _state["dst_fmt"]
+    dst_channels = convert_channels(_state["src_channels"], src_fmt, dst_fmt,
                                     forces, field_remap, ch_range)
     active = sum(1 for c in dst_channels if not c.get("_empty"))
 
-    if save_prof:
-        with open(save_prof, "w") as fh:
-            json.dump({"forces": forces, "field_remap": field_remap}, fh, indent=2)
+    # Derive output filename stem from first input file
+    src_stem = Path(_state["src_filenames"][0]).stem if _state["src_filenames"] else "output"
+    dst_id   = dst_fmt.FORMAT_ID
 
-    if split_dir and DST_FMT.MULTI_FILE:
-        out_dir = Path(split_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        pattern = str(out_dir / "group_{}.csv")
-        written = DST_FMT.serialize_groups(dst_channels, pattern)
-        return {"ok": True, "active": active, "files": written,
-                "message": f"Written {len(written)} group file(s) to {split_dir}"}
+    out_files: List[Dict] = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        if dst_fmt.MULTI_FILE:
+            pattern = os.path.join(tmpdir, "group_{}.csv")
+            written = dst_fmt.serialize_groups(dst_channels, pattern)
+            for fp in written:
+                with open(fp, "rb") as fh:
+                    out_files.append({
+                        "name":        os.path.basename(fp),
+                        "content_b64": base64.b64encode(fh.read()).decode(),
+                    })
+        else:
+            fp = os.path.join(tmpdir, f"{src_stem}_{dst_id}.csv")
+            dst_fmt.serialize(dst_channels, fp)
+            with open(fp, "rb") as fh:
+                out_files.append({
+                    "name":        os.path.basename(fp),
+                    "content_b64": base64.b64encode(fh.read()).decode(),
+                })
 
-    DST_FMT.serialize(dst_channels, OUTPUT_FILE)
-    return {"ok": True, "active": active, "files": [OUTPUT_FILE],
-            "message": f"Wrote {active} active channels → {OUTPUT_FILE}"}
+    return {"ok": True, "active": active, "files": out_files}
 
 
 # ── HTTP server ───────────────────────────────────────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass   # suppress access log noise
+    def log_message(self, *_): pass
 
-    # helpers
     def _send_json(self, data, status=200):
         body = json.dumps(data, default=str).encode()
         self.send_response(status)
@@ -142,79 +221,45 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(n)) if n else {}
 
-    # routing
     def do_GET(self):
         if self.path == "/":
-            self._send_html(render_page())
+            self._send_html(HTML_PAGE)
+        elif self.path == "/api/formats":
+            self._send_json(get_formats())
+        elif self.path == "/api/info":
+            self._send_json(get_info())
         else:
             self.send_error(404)
 
     def do_POST(self):
         try:
             body = self._read_json()
-            if self.path == "/api/preview":
-                self._send_json(api_preview(body))
-            elif self.path == "/api/convert":
-                self._send_json(api_convert(body))
-            else:
-                self.send_error(404)
+            if   self.path == "/api/load":    self._send_json(api_load(body))
+            elif self.path == "/api/preview": self._send_json(api_preview(body))
+            elif self.path == "/api/convert": self._send_json(api_convert(body))
+            else: self.send_error(404)
         except Exception as e:
-            self._send_json({"ok": False, "error": str(e)}, 500)
+            import traceback
+            self._send_json({"ok": False, "error": str(e),
+                             "trace": traceback.format_exc()}, 500)
 
     def do_OPTIONS(self):
         self.send_response(204)
         self.end_headers()
 
 
-# ── Page renderer ─────────────────────────────────────────────────────────────
-
-def render_page() -> str:
-    info_json = json.dumps(get_info(), default=str)
-    return HTML_PAGE.replace("__INFO_JSON__", info_json)
-
-
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main():
-    global SRC_FMT, DST_FMT, INPUT_FILES, OUTPUT_FILE, SRC_CHANNELS, SRC_SAMPLE
-
     p = argparse.ArgumentParser(description="Radio CSV converter — Web UI")
-    p.add_argument("from_fmt", metavar="FROM")
-    p.add_argument("to_fmt",   metavar="TO")
-    p.add_argument("-i", "--input",  nargs="+", metavar="FILE", required=True)
-    p.add_argument("-o", "--output", metavar="FILE", default="output.csv")
-    p.add_argument("--port", type=int, default=7373)
+    p.add_argument("--port",       type=int, default=7373)
     p.add_argument("--no-browser", action="store_true")
     args = p.parse_args()
-
-    if args.from_fmt not in radios.REGISTRY:
-        print(f"Unknown format: {args.from_fmt!r}", file=sys.stderr); return 1
-    if args.to_fmt not in radios.REGISTRY:
-        print(f"Unknown format: {args.to_fmt!r}", file=sys.stderr); return 1
-
-    SRC_FMT     = radios.REGISTRY[args.from_fmt]
-    DST_FMT     = radios.REGISTRY[args.to_fmt]
-    INPUT_FILES = args.input
-    OUTPUT_FILE = args.output
-
-    if SRC_FMT.MULTI_FILE and len(INPUT_FILES) > 1:
-        SRC_CHANNELS = SRC_FMT.parse_groups(INPUT_FILES)
-    else:
-        SRC_CHANNELS = SRC_FMT.parse(INPUT_FILES[0])
-
-    for ch in SRC_CHANNELS:
-        if not ch.get("_empty"):
-            SRC_SAMPLE = {k: v for k, v in ch.items() if not k.startswith("_")}
-            break
-
-    active = sum(1 for c in SRC_CHANNELS if not c.get("_empty"))
-    print(f"Loaded  {len(SRC_CHANNELS)} slots ({active} active)")
-    print(f"Convert {SRC_FMT.FORMAT_NAME} → {DST_FMT.FORMAT_NAME}")
 
     port   = args.port
     server = HTTPServer(("127.0.0.1", port), Handler)
     url    = f"http://127.0.0.1:{port}"
-    print(f"Web UI  → {url}  (Ctrl+C to stop)\n")
+    print(f"Web UI  → {url}  (Ctrl+C to stop)")
 
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
@@ -226,9 +271,7 @@ def main():
     return 0
 
 
-# ── HTML template (edit freely — it's just a string) ─────────────────────────
-# __INFO_JSON__ is replaced at runtime with the JSON info object.
-# Must be defined before main() is called, so keep it above __main__.
+# ── HTML page ─────────────────────────────────────────────────────────────────
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -255,7 +298,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 body { font-family: system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); font-size:14px; }
 
-/* Header */
 header {
   background:var(--surface); border-bottom:1px solid var(--border);
   padding:0 24px; display:flex; align-items:center; gap:10px;
@@ -266,9 +308,8 @@ header h1 { font-size:16px; font-weight:700; letter-spacing:-.3px; flex-shrink:0
 .spacer { flex:1; }
 
 .badge {
-  display:inline-flex; align-items:center;
-  padding:3px 10px; border-radius:20px; font-size:12px; font-weight:500;
-  white-space:nowrap; flex-shrink:0;
+  display:inline-flex; align-items:center; padding:3px 10px; border-radius:20px;
+  font-size:12px; font-weight:500; white-space:nowrap; flex-shrink:0;
 }
 .b-blue  { background:#dbeafe; color:#1d4ed8; }
 .b-green { background:#dcfce7; color:#166534; }
@@ -276,28 +317,71 @@ header h1 { font-size:16px; font-weight:700; letter-spacing:-.3px; flex-shrink:0
 .b-sm    { padding:2px 7px; font-size:11px; }
 
 .btn {
-  padding:7px 16px; border-radius:7px; border:none;
-  font-size:13px; font-weight:500; cursor:pointer;
-  display:inline-flex; align-items:center; gap:6px;
+  padding:7px 16px; border-radius:7px; border:none; font-size:13px; font-weight:500;
+  cursor:pointer; display:inline-flex; align-items:center; gap:6px;
   transition:filter .15s, transform .1s; white-space:nowrap; flex-shrink:0;
 }
-.btn:hover   { filter:brightness(.9); }
-.btn:active  { transform:scale(.97); }
+.btn:hover  { filter:brightness(.9); }
+.btn:active { transform:scale(.97); }
 .btn:disabled { opacity:.5; cursor:not-allowed; }
 .btn-primary { background:var(--accent); color:#fff; }
 .btn-success { background:var(--green);  color:#fff; }
-.btn-outline {
-  background:transparent; border:1.5px solid var(--border); color:var(--text);
-}
+.btn-outline { background:transparent; border:1.5px solid var(--border); color:var(--text); }
 .btn-outline:hover { background:var(--bg); }
 
-/* Main grid */
+/* ── Setup ── */
+#setup-section {
+  min-height:calc(100vh - 52px); display:flex;
+  align-items:center; justify-content:center; padding:32px 16px;
+}
+.setup-card {
+  background:var(--surface); border:1px solid var(--border);
+  border-radius:12px; padding:32px 36px; width:100%; max-width:560px;
+  box-shadow:0 4px 24px rgba(0,0,0,.07);
+}
+.setup-card h2 { font-size:17px; font-weight:700; margin-bottom:24px; }
+.setup-formats {
+  display:grid; grid-template-columns:1fr 32px 1fr; align-items:end;
+  gap:10px; margin-bottom:22px;
+}
+.setup-arrow { text-align:center; font-size:22px; color:var(--muted); padding-bottom:6px; }
+.s-grp { display:flex; flex-direction:column; gap:5px; }
+.s-lbl { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.45px; color:var(--muted); }
+.s-sel, .s-inp {
+  padding:7px 10px; border:1.5px solid var(--border); border-radius:7px;
+  font-size:13px; font-family:inherit; background:var(--surface); color:var(--text); width:100%;
+}
+.s-sel:focus, .s-inp:focus { outline:none; border-color:var(--accent); }
+.s-field { margin-bottom:18px; }
+.s-hint  { font-size:11px; color:var(--muted); margin-top:4px; min-height:14px; }
+
+/* File drop zone */
+.dropzone {
+  border:2px dashed var(--border); border-radius:8px; padding:20px 16px;
+  text-align:center; cursor:pointer; transition:border-color .15s, background .15s;
+  position:relative;
+}
+.dropzone:hover, .dropzone.drag { border-color:var(--accent); background:#f0f5ff; }
+.dropzone input[type=file] {
+  position:absolute; inset:0; opacity:0; cursor:pointer; width:100%; height:100%;
+}
+.dz-icon  { font-size:28px; margin-bottom:6px; }
+.dz-label { font-size:13px; color:var(--muted); }
+.dz-label strong { color:var(--accent); }
+.dz-files { margin-top:10px; font-size:12px; font-family:var(--mono); color:var(--text); }
+.dz-file  { display:inline-block; background:#eff6ff; color:#1d4ed8; border-radius:4px; padding:2px 7px; margin:2px; }
+
+.s-err {
+  background:#fee2e2; color:#991b1b; border-radius:7px;
+  padding:9px 14px; font-size:13px; margin-bottom:16px;
+}
+.hidden { display:none !important; }
+
+/* ── Main grid ── */
 main {
   max-width:1440px; margin:0 auto; padding:18px 22px;
   display:grid; grid-template-columns:260px 1fr; gap:14px;
 }
-
-/* Card */
 .card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; }
 .card-head {
   padding:9px 15px; background:#f9fafb; border-bottom:1px solid var(--border);
@@ -307,9 +391,9 @@ main {
 
 /* Options bar */
 .opt-bar {
-  grid-column:1/-1;
-  background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
-  padding:12px 18px; display:flex; align-items:flex-end; gap:18px; flex-wrap:wrap;
+  grid-column:1/-1; background:var(--surface); border:1px solid var(--border);
+  border-radius:var(--radius); padding:12px 18px;
+  display:flex; align-items:flex-end; gap:18px; flex-wrap:wrap;
 }
 .opt-grp { display:flex; flex-direction:column; gap:4px; }
 .opt-lbl { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); }
@@ -328,7 +412,7 @@ main {
 }
 .sf:last-child { border-bottom:none; }
 .sf-n { font-family:var(--mono); font-size:12px; font-weight:700; color:var(--accent); }
-.sf-d { font-size:11px; color:var(--muted); grid-column:1; }
+.sf-d { font-size:11px; color:var(--muted); }
 .sf-v {
   font-family:var(--mono); font-size:11px;
   background:#eff6ff; color:#1d4ed8; padding:1px 5px; border-radius:3px;
@@ -357,10 +441,9 @@ table.mt { width:100%; border-collapse:collapse; }
 .dot.mapfrom { background:var(--purple); }
 
 .td-name { font-family:var(--mono); font-size:12px; font-weight:700; white-space:nowrap; }
-.td-desc { font-size:12px; color:var(--muted); min-width:150px; max-width:210px; }
+.td-desc { font-size:12px; color:var(--muted); min-width:160px; max-width:240px; }
 .td-vals { font-family:var(--mono); font-size:11px; color:var(--muted); white-space:nowrap; }
 
-/* Mode tabs */
 .tabs { display:inline-flex; border:1.5px solid var(--border); border-radius:6px; overflow:hidden; flex-shrink:0; }
 .tab {
   padding:4px 10px; border:none; background:transparent;
@@ -376,10 +459,9 @@ table.mt { width:100%; border-collapse:collapse; }
 .inp, .sel {
   padding:4px 8px; border:1.5px solid var(--border); border-radius:5px;
   font-size:12px; font-family:var(--mono); background:var(--surface); color:var(--text);
-  min-width:110px; flex:1; max-width:220px;
+  min-width:90px; flex:1; max-width:200px;
 }
 .inp:focus, .sel:focus { outline:none; border-color:var(--accent); }
-.hidden { display:none !important; }
 
 /* Status */
 #status { grid-column:1/-1; padding:10px 15px; border-radius:7px; font-size:13px; font-weight:500; display:none; }
@@ -402,7 +484,6 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
 .pt td.frc { color:var(--warn); }
 .pt td.map { color:var(--purple); }
 
-/* Spinner */
 .spin { display:inline-block; width:13px; height:13px; border:2px solid rgba(255,255,255,.4); border-top-color:#fff; border-radius:50%; animation:sp .55s linear infinite; }
 @keyframes sp { to { transform:rotate(360deg); } }
 </style>
@@ -411,265 +492,461 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
 
 <header>
   <h1>📻 Radio CSV Converter</h1>
-  <span id="hdr-src"  class="badge b-blue"></span>
-  <span style="color:var(--muted);font-size:22px;font-weight:200;line-height:1">→</span>
-  <span id="hdr-dst"  class="badge b-green"></span>
-  <span id="hdr-info" class="badge b-gray" style="font-size:11px"></span>
+  <span id="hdr-src"  class="badge b-blue  hidden"></span>
+  <span id="hdr-arr"  class="hidden" style="color:var(--muted);font-size:22px;font-weight:200;line-height:1">→</span>
+  <span id="hdr-dst"  class="badge b-green hidden"></span>
+  <span id="hdr-info" class="badge b-gray  hidden" style="font-size:11px"></span>
   <div class="spacer"></div>
-  <button class="btn btn-outline" onclick="doPreview()" style="margin-right:6px">🔍 Preview</button>
-  <button class="btn btn-success" id="btn-conv" onclick="doConvert()">▶ Convert &amp; Save</button>
+  <button id="hdr-change"  class="btn btn-outline hidden" style="font-size:12px" onclick="enterSetupMode()">← Change</button>
+  <button id="hdr-preview" class="btn btn-outline hidden" style="margin-right:6px" onclick="doPreview()">🔍 Preview</button>
+  <button id="hdr-convert" class="btn btn-success hidden" onclick="doConvert()">⬇ Convert &amp; Download</button>
 </header>
 
-<main>
+<!-- ── Setup ── -->
+<div id="setup-section">
+  <div class="setup-card">
+    <h2>Set up a conversion</h2>
 
-<!-- Options bar -->
-<div class="opt-bar">
-  <div class="opt-grp">
-    <span class="opt-lbl">Channel range</span>
-    <input class="opt-inp" id="o-range" placeholder="e.g. 1-50 or 1,5,10-20" style="width:220px">
-  </div>
-  <div class="opt-grp">
-    <span class="opt-lbl">Preview rows</span>
-    <input class="opt-inp" id="o-limit" type="number" value="8" min="1" max="200" style="width:72px">
-  </div>
-  <div class="opt-grp" id="split-opt" style="display:none">
-    <span class="opt-lbl">Split into groups dir</span>
-    <input class="opt-inp" id="o-split" placeholder="./output/" style="width:170px">
-  </div>
-  <div class="opt-grp">
-    <span class="opt-lbl">Save profile (.json)</span>
-    <input class="opt-inp" id="o-profile" placeholder="preset.json" style="width:160px">
-  </div>
-  <button class="btn btn-outline" style="height:32px;align-self:flex-end;font-size:12px" onclick="resetAll()">↺ Reset mapping</button>
-</div>
+    <div class="setup-formats">
+      <div class="s-grp">
+        <span class="s-lbl">Source format</span>
+        <select id="setup-src" class="s-sel" onchange="onSrcChange()"></select>
+      </div>
+      <div class="setup-arrow">→</div>
+      <div class="s-grp">
+        <span class="s-lbl">Destination format</span>
+        <select id="setup-dst" class="s-sel" onchange="onDstChange()"></select>
+      </div>
+    </div>
 
-<!-- Source sidebar -->
-<div id="src-panel" class="card">
-  <div class="card-head">
-    Source fields
-    <span id="src-badge" class="badge b-gray b-sm"></span>
-  </div>
-  <div id="src-list"></div>
-</div>
+    <div class="s-field">
+      <div class="s-lbl" style="margin-bottom:8px">Input file(s)</div>
+      <div class="dropzone" id="dropzone"
+           ondragover="event.preventDefault();this.classList.add('drag')"
+           ondragleave="this.classList.remove('drag')"
+           ondrop="handleDrop(event)">
+        <input type="file" id="file-input" multiple accept=".csv"
+               onchange="handleFileSelect(this.files)">
+        <div class="dz-icon">📂</div>
+        <div class="dz-label">
+          <strong>Click to browse</strong> or drag &amp; drop CSV file(s)
+        </div>
+        <div id="dz-files" class="dz-files"></div>
+      </div>
+      <div id="input-hint" class="s-hint"></div>
+    </div>
 
-<!-- Mapping table -->
-<div class="card">
-  <div class="card-head">
-    Destination field mapping
-    <span style="color:var(--muted);font-size:11px;font-weight:400">
-      <span class="dot auto" style="vertical-align:middle"></span> auto &nbsp;
-      <span class="dot force" style="vertical-align:middle"></span> forced &nbsp;
-      <span class="dot mapfrom" style="vertical-align:middle"></span> mapped from source
-    </span>
-  </div>
-  <div class="mt-wrap">
-    <table class="mt">
-      <thead><tr>
-        <th class="dot-cell"></th>
-        <th>Field</th>
-        <th>Description</th>
-        <th>Mapping / Value</th>
-        <th>Valid values</th>
-      </tr></thead>
-      <tbody id="mt-body"></tbody>
-    </table>
+    <div id="setup-err" class="s-err hidden"></div>
+
+    <button id="load-btn" class="btn btn-primary" onclick="doLoad()" disabled>
+      Load &amp; Configure →
+    </button>
   </div>
 </div>
 
-<!-- Status -->
-<div id="status"></div>
+<!-- ── Conversion view ── -->
+<main id="main-section" style="display:none">
 
-<!-- Preview -->
-<div id="prev-section" class="card">
-  <div class="card-head">
-    Preview
-    <span id="prev-badge" class="badge b-gray b-sm">— click Preview</span>
+  <div class="opt-bar">
+    <div class="opt-grp">
+      <span class="opt-lbl">Channel range</span>
+      <input class="opt-inp" id="o-range" placeholder="e.g. 1-50 or 1,5,10-20" style="width:210px">
+    </div>
+    <div class="opt-grp">
+      <span class="opt-lbl">Preview rows</span>
+      <input class="opt-inp" id="o-limit" type="number" value="8" min="1" max="200" style="width:70px">
+    </div>
+    <button class="btn btn-outline" style="height:32px;align-self:flex-end;font-size:12px" onclick="resetAll()">↺ Reset mapping</button>
   </div>
-  <div class="prev-wrap">
-    <table class="pt">
-      <thead id="pt-head"><tr><th>—</th></tr></thead>
-      <tbody id="pt-body"></tbody>
-    </table>
+
+  <div id="src-panel" class="card">
+    <div class="card-head">
+      Source fields
+      <span id="src-badge" class="badge b-gray b-sm"></span>
+    </div>
+    <div id="src-list"></div>
   </div>
-</div>
+
+  <div class="card">
+    <div class="card-head">
+      Destination field mapping
+      <span style="color:var(--muted);font-size:11px;font-weight:400">
+        <span class="dot auto"    style="vertical-align:middle"></span> auto &nbsp;
+        <span class="dot force"   style="vertical-align:middle"></span> forced &nbsp;
+        <span class="dot mapfrom" style="vertical-align:middle"></span> mapped from source
+      </span>
+    </div>
+    <div class="mt-wrap">
+      <table class="mt">
+        <thead><tr>
+          <th class="dot-cell"></th>
+          <th>Field</th>
+          <th>Description</th>
+          <th>Mapping / Value</th>
+          <th>Valid values</th>
+        </tr></thead>
+        <tbody id="mt-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="status"></div>
+
+  <div id="prev-section" class="card">
+    <div class="card-head">
+      Preview
+      <span id="prev-badge" class="badge b-gray b-sm">— click Preview</span>
+    </div>
+    <div class="prev-wrap">
+      <table class="pt">
+        <thead id="pt-head"><tr><th>—</th></tr></thead>
+        <tbody id="pt-body"></tbody>
+      </table>
+    </div>
+  </div>
 
 </main>
 
 <script>
-const INFO = __INFO_JSON__;
+// ── State ─────────────────────────────────────────────────────────────────
+let FORMATS   = [];
+let INFO      = null;
+let srcF      = [], dstF = [];
+let fstate    = {};
+let loadedFiles = [];   // File objects selected by user
 
-let srcF = INFO.src_fields;
-let dstF = INFO.dst_fields;
-let state = {};  // { [name]: { mode:'auto'|'force'|'mapfrom', force:str, mapfrom:str } }
+// ── Boot ──────────────────────────────────────────────────────────────────
+async function boot() {
+  FORMATS = await get('/api/formats');
+  populateFormatSelects();
+}
 
-/* ── Init ── */
-function init() {
-  document.getElementById("hdr-src").textContent  = INFO.src_name;
-  document.getElementById("hdr-dst").textContent  = INFO.dst_name;
-  document.getElementById("hdr-info").textContent =
-    `${INFO.input.split(/[\\/]/).pop()}  →  ${INFO.output.split(/[\\/]/).pop()}  ·  ${INFO.src_active} active / ${INFO.src_total} slots`;
+// ── Format selects ────────────────────────────────────────────────────────
+function populateFormatSelects() {
+  const opts = FORMATS.map(f => `<option value="${f.id}">${f.name}</option>`).join('');
+  document.getElementById('setup-src').innerHTML = opts;
+  document.getElementById('setup-dst').innerHTML = opts;
+  if (FORMATS.length >= 2) document.getElementById('setup-dst').selectedIndex = 1;
+  onSrcChange();
+  onDstChange();
+}
 
-  if (INFO.dst_id === "vrn76")
-    document.getElementById("split-opt").style.display = "flex";
+function onSrcChange() {
+  const id  = document.getElementById('setup-src').value;
+  const fmt = FORMATS.find(f => f.id === id);
+  document.getElementById('input-hint').textContent = fmt?.multi_file
+    ? 'Multi-file format — select all group files at once.'
+    : '';
+  // reset file selection when format changes
+  clearFiles();
+}
+function onDstChange() { /* nothing needed */ }
+
+// ── File picker / drag-drop ───────────────────────────────────────────────
+function handleDrop(ev) {
+  ev.preventDefault();
+  document.getElementById('dropzone').classList.remove('drag');
+  handleFileSelect(ev.dataTransfer.files);
+}
+
+function handleFileSelect(files) {
+  loadedFiles = Array.from(files).filter(f => f.name.endsWith('.csv'));
+  renderFileList();
+}
+
+function clearFiles() {
+  loadedFiles = [];
+  document.getElementById('file-input').value = '';
+  renderFileList();
+}
+
+function renderFileList() {
+  const el  = document.getElementById('dz-files');
+  const btn = document.getElementById('load-btn');
+  if (!loadedFiles.length) {
+    el.innerHTML = '';
+    btn.disabled = true;
+    return;
+  }
+  el.innerHTML = loadedFiles.map(f =>
+    `<span class="dz-file">${esc(f.name)}</span>`
+  ).join('');
+  btn.disabled = false;
+}
+
+// ── Load ──────────────────────────────────────────────────────────────────
+async function doLoad() {
+  if (!loadedFiles.length) { setSetupErr('Please select at least one CSV file.'); return; }
+  setSetupErr('');
+
+  const btn = document.getElementById('load-btn');
+  btn.disabled    = true;
+  btn.textContent = 'Loading…';
+
+  try {
+    const filesData = await Promise.all(loadedFiles.map(async f => ({
+      name:        f.name,
+      content_b64: arrayBufToB64(await f.arrayBuffer()),
+    })));
+
+    const src_id = document.getElementById('setup-src').value;
+    const dst_id = document.getElementById('setup-dst').value;
+    const res    = await post('/api/load', { src_id, dst_id, files: filesData });
+
+    if (!res.ok) { setSetupErr(res.error); return; }
+    enterConversionMode(res);
+  } finally {
+    btn.disabled    = false;
+    btn.textContent = 'Load & Configure →';
+  }
+}
+
+// ── Setup helpers ─────────────────────────────────────────────────────────
+function setSetupErr(msg) {
+  const el = document.getElementById('setup-err');
+  el.textContent = msg;
+  el.classList.toggle('hidden', !msg);
+}
+
+function enterSetupMode() {
+  document.getElementById('setup-section').style.display = 'flex';
+  document.getElementById('main-section').style.display  = 'none';
+  ['hdr-src','hdr-arr','hdr-dst','hdr-info','hdr-change','hdr-preview','hdr-convert']
+    .forEach(id => document.getElementById(id).classList.add('hidden'));
+  setSetupErr('');
+}
+
+// ── Conversion view ───────────────────────────────────────────────────────
+function enterConversionMode(info) {
+  INFO = info;
+  srcF = info.src.fields;
+  dstF = info.dst.fields;
+
+  document.getElementById('hdr-src').textContent  = info.src.name;
+  document.getElementById('hdr-dst').textContent  = info.dst.name;
+  const fname = info.src_filenames[0] || '';
+  document.getElementById('hdr-info').textContent =
+    `${fname}  ·  ${info.src_active} active / ${info.src_total} slots`;
+  ['hdr-src','hdr-arr','hdr-dst','hdr-info','hdr-change','hdr-preview','hdr-convert']
+    .forEach(id => document.getElementById(id).classList.remove('hidden'));
 
   buildSourcePanel();
   buildMappingTable();
+
+  document.getElementById('setup-section').style.display = 'none';
+  document.getElementById('main-section').style.display  = 'grid';
+
   doPreview();
 }
 
-/* ── Source panel ── */
+// ── Source sidebar ────────────────────────────────────────────────────────
 function buildSourcePanel() {
-  document.getElementById("src-badge").textContent = srcF.length + " fields";
+  document.getElementById('src-badge').textContent = srcF.length + ' fields';
   const s = INFO.src_sample;
-  document.getElementById("src-list").innerHTML = srcF.map(f => {
-    const v = s[f.name];
-    const empty = v === undefined || v === "" || v === null;
+  document.getElementById('src-list').innerHTML = srcF.map(f => {
+    const v = s[f.name]; const empty = v === undefined || v === '' || v === null;
     return `<div class="sf">
-      <span class="sf-n">${f.name}</span>
-      <span class="sf-d">${f.description}</span>
-      <span class="sf-v${empty ? " em" : ""}" title="${esc(String(v ?? ""))}">${empty ? "—" : esc(String(v))}</span>
+      <span class="sf-n">${esc(f.name)}</span>
+      <span class="sf-d">${esc(f.description)}</span>
+      <span class="sf-v${empty?' em':''}" title="${esc(String(v??''))}">${empty?'—':esc(String(v))}</span>
     </div>`;
-  }).join("");
+  }).join('');
 }
 
-/* ── Mapping table ── */
+// ── Mapping table ─────────────────────────────────────────────────────────
 function buildMappingTable() {
+  fstate = {};
   const srcOpts = srcF.map(sf =>
-    `<option value="${sf.name}">${sf.name} — ${sf.description}</option>`
-  ).join("");
+    `<option value="${sf.name}">${sf.name} — ${esc(sf.description)}</option>`
+  ).join('');
 
   dstF.forEach(f => {
-    state[f.name] = { mode: "auto", force: String(f.default), mapfrom: srcF[0]?.name || "" };
+    fstate[f.name] = { mode:'auto', force:String(f.default), mapfrom:srcF[0]?.name||'' };
   });
 
-  document.getElementById("mt-body").innerHTML = dstF.map(f => {
-    const choices = f.choices.length ? f.choices.join(", ") : "—";
+  document.getElementById('mt-body').innerHTML = dstF.map(f => {
+    const hasChoices = f.choices && f.choices.length > 0;
+    const choicesStr = hasChoices ? f.choices.join(', ') : '—';
+    const defVal     = String(f.default);
+
+    const forceCtrl = hasChoices
+      ? `<select class="sel hidden" id="fc-${f.name}"
+                 onchange="fstate['${f.name}'].force=this.value">
+           ${f.choices.map(c =>
+               `<option value="${c}"${c===defVal?' selected':''}>${c}</option>`
+             ).join('')}
+         </select>`
+      : `<input class="inp hidden" id="fi-${f.name}" type="text"
+               value="${esc(defVal)}" placeholder="${esc(choicesStr)}"
+               oninput="fstate['${f.name}'].force=this.value">`;
+
     return `<tr id="tr-${f.name}">
       <td class="dot-cell"><span class="dot auto" id="dot-${f.name}"></span></td>
-      <td class="td-name">${f.name}</td>
-      <td class="td-desc">${f.description}</td>
+      <td class="td-name">${esc(f.name)}</td>
+      <td class="td-desc" title="${esc(f.description)}">${esc(f.description)}</td>
       <td><div class="ctrl">
         <div class="tabs">
-          <button class="tab on" id="t-${f.name}-auto"    onclick="setMode('${f.name}','auto')">Auto</button>
-          <button class="tab force"  id="t-${f.name}-force"   onclick="setMode('${f.name}','force')">= Force</button>
-          <button class="tab mapfrom" id="t-${f.name}-mapfrom" onclick="setMode('${f.name}','mapfrom')">↔ Map from</button>
+          <button class="tab on"      id="t-${f.name}-auto"    onclick="setMode('${f.name}','auto')">Auto</button>
+          <button class="tab force"   id="t-${f.name}-force"   onclick="setMode('${f.name}','force')">=&nbsp;Force</button>
+          <button class="tab mapfrom" id="t-${f.name}-mapfrom" onclick="setMode('${f.name}','mapfrom')">↔&nbsp;Map</button>
         </div>
-        <input  class="inp hidden" id="fi-${f.name}" type="text"
-                value="${esc(String(f.default))}" placeholder="${esc(choices)}"
-                oninput="state['${f.name}'].force=this.value">
+        ${forceCtrl}
         <select class="sel hidden" id="ms-${f.name}"
-                onchange="state['${f.name}'].mapfrom=this.value">
+                onchange="fstate['${f.name}'].mapfrom=this.value">
           ${srcOpts}
         </select>
       </div></td>
-      <td class="td-vals">${esc(choices)}</td>
+      <td class="td-vals">${esc(choicesStr)}</td>
     </tr>`;
-  }).join("");
+  }).join('');
 }
 
 function setMode(name, mode) {
-  state[name].mode = mode;
-  ["auto","force","mapfrom"].forEach(m => {
-    const t = document.getElementById(`t-${name}-${m}`);
-    t.classList.toggle("on", m === mode);
+  const f = dstF.find(x => x.name === name);
+  const hasChoices = f && f.choices && f.choices.length > 0;
+  fstate[name].mode = mode;
+
+  ['auto','force','mapfrom'].forEach(m => {
+    document.getElementById(`t-${name}-${m}`)?.classList.toggle('on', m === mode);
   });
-  document.getElementById(`fi-${name}`).classList.toggle("hidden", mode !== "force");
-  document.getElementById(`ms-${name}`).classList.toggle("hidden", mode !== "mapfrom");
-  const d = document.getElementById(`dot-${name}`);
-  d.className = "dot " + (mode === "force" ? "force" : mode === "mapfrom" ? "mapfrom" : "auto");
+
+  const fi = document.getElementById(`fi-${name}`);
+  const fc = document.getElementById(`fc-${name}`);
+  const ms = document.getElementById(`ms-${name}`);
+  if (fi) fi.classList.toggle('hidden', mode !== 'force' || hasChoices);
+  if (fc) fc.classList.toggle('hidden', mode !== 'force' || !hasChoices);
+  if (ms) ms.classList.toggle('hidden', mode !== 'mapfrom');
+
+  const dot = document.getElementById(`dot-${name}`);
+  dot.className = 'dot ' + (mode==='force' ? 'force' : mode==='mapfrom' ? 'mapfrom' : 'auto');
 }
 
 function resetAll() {
   dstF.forEach(f => {
-    state[f.name] = { mode:"auto", force:String(f.default), mapfrom:srcF[0]?.name||"" };
-    setMode(f.name, "auto");
-    document.getElementById(`fi-${f.name}`).value = f.default;
+    fstate[f.name] = { mode:'auto', force:String(f.default), mapfrom:srcF[0]?.name||'' };
+    setMode(f.name, 'auto');
+    const fi = document.getElementById(`fi-${f.name}`);
+    const fc = document.getElementById(`fc-${f.name}`);
+    if (fi) fi.value = f.default;
+    if (fc) fc.value = f.default;
   });
 }
 
-/* ── Collect ── */
+// ── Collect ───────────────────────────────────────────────────────────────
 function collect() {
   const forces = {}, remap = {};
-  for (const [name, st] of Object.entries(state)) {
-    if (st.mode === "force"   && st.force)   forces[name] = st.force;
-    if (st.mode === "mapfrom" && st.mapfrom) remap[name]  = st.mapfrom;
+  for (const [name, st] of Object.entries(fstate)) {
+    if (st.mode==='force'   && st.force)   forces[name] = st.force;
+    if (st.mode==='mapfrom' && st.mapfrom) remap[name]  = st.mapfrom;
   }
   return {
-    forces, field_remap: remap,
-    range:            (document.getElementById("o-range").value   || "").trim(),
-    limit:            parseInt(document.getElementById("o-limit").value) || 8,
-    split_groups_dir: (document.getElementById("o-split")?.value  || "").trim(),
-    save_profile:     (document.getElementById("o-profile").value || "").trim(),
+    forces,
+    field_remap: remap,
+    range: document.getElementById('o-range').value.trim(),
+    limit: parseInt(document.getElementById('o-limit').value) || 8,
   };
 }
 
-/* ── Preview ── */
+// ── Preview ───────────────────────────────────────────────────────────────
 async function doPreview() {
   clearStatus();
-  const res = await post("/api/preview", collect());
-  if (!res.ok) { showStatus("Preview error: " + res.error, "error"); return; }
-  renderPreview(res.fields, res.rows, collect().forces, collect().field_remap);
-  document.getElementById("prev-badge").textContent = res.rows.length + " channels";
+  const res = await post('/api/preview', collect());
+  if (!res.ok) { showStatus('Preview error: ' + res.error, 'error'); return; }
+  const c = collect();
+  renderPreview(res.fields, res.rows, c.forces, c.field_remap);
+  document.getElementById('prev-badge').textContent = res.rows.length + ' channels';
 }
 
 function renderPreview(fields, rows, forces, remap) {
-  document.getElementById("pt-head").innerHTML =
-    "<tr>" + fields.map(f => `<th>${f}</th>`).join("") + "</tr>";
-  document.getElementById("pt-body").innerHTML = rows.map(row =>
-    "<tr>" + fields.map(f => {
-      const v = row[f];
-      const empty = v === "" || v === undefined || v === null;
-      const cls   = empty ? "em" : forces[f] !== undefined ? "frc" : remap[f] !== undefined ? "map" : "";
-      return `<td class="${cls}">${empty ? "—" : esc(String(v))}</td>`;
-    }).join("") + "</tr>"
-  ).join("");
+  document.getElementById('pt-head').innerHTML =
+    '<tr>' + fields.map(f => `<th>${f}</th>`).join('') + '</tr>';
+  document.getElementById('pt-body').innerHTML = rows.map(row =>
+    '<tr>' + fields.map(f => {
+      const v   = row[f];
+      const emp = v==='' || v===undefined || v===null;
+      const cls = emp ? 'em' : forces[f]!==undefined ? 'frc' : remap[f]!==undefined ? 'map' : '';
+      return `<td class="${cls}">${emp ? '—' : esc(String(v))}</td>`;
+    }).join('') + '</tr>'
+  ).join('');
 }
 
-/* ── Convert ── */
+// ── Convert & Download ────────────────────────────────────────────────────
 async function doConvert() {
-  const btn = document.getElementById("btn-conv");
-  btn.innerHTML = `<span class="spin"></span> Writing…`;
-  btn.disabled = true;
+  const btn = document.getElementById('hdr-convert');
+  btn.innerHTML = `<span class="spin"></span> Converting…`;
+  btn.disabled  = true;
   clearStatus();
   try {
-    const res = await post("/api/convert", collect());
-    if (res.ok) { showStatus("✔ " + res.message, "ok"); doPreview(); }
-    else        { showStatus("✖ " + res.error,   "error"); }
+    const res = await post('/api/convert', collect());
+    if (!res.ok) { showStatus('✖ ' + res.error, 'error'); return; }
+
+    // Trigger one browser download per file, staggered slightly
+    res.files.forEach((f, i) => {
+      setTimeout(() => triggerDownload(f.name, f.content_b64), i * 250);
+    });
+
+    const n = res.files.length;
+    showStatus(
+      `✔ ${res.active} active channels — downloading ${n} file${n>1?'s':''}: ` +
+      res.files.map(f => f.name).join(', '),
+      'ok'
+    );
+    doPreview();
   } finally {
-    btn.innerHTML = "▶ Convert &amp; Save";
-    btn.disabled = false;
+    btn.innerHTML = '⬇ Convert &amp; Download';
+    btn.disabled  = false;
   }
 }
 
-/* ── Helpers ── */
+function triggerDownload(name, content_b64) {
+  const bytes = Uint8Array.from(atob(content_b64), c => c.charCodeAt(0));
+  const blob  = new Blob([bytes], { type: 'text/csv;charset=utf-8' });
+  const url   = URL.createObjectURL(blob);
+  const a     = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+function arrayBufToB64(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = '';
+  // chunk to avoid stack overflow on large arrays
+  for (let i = 0; i < bytes.length; i += 8192)
+    s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+
+async function get(url) {
+  try { return await (await fetch(url)).json(); } catch(e) { return {}; }
+}
 async function post(url, body) {
   try {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(body),
-    });
-    return await r.json();
-  } catch(e) { return { ok: false, error: String(e) }; }
+    return await (await fetch(url, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),
+    })).json();
+  } catch(e) { return { ok:false, error:String(e) }; }
 }
 
 function showStatus(msg, cls) {
-  const el = document.getElementById("status");
-  el.textContent = msg;
-  el.className = cls;
+  const el = document.getElementById('status');
+  el.textContent = msg; el.className = cls; el.style.display = '';
 }
 function clearStatus() {
-  const el = document.getElementById("status");
-  el.textContent = "";
-  el.className = "";
+  const el = document.getElementById('status');
+  el.textContent = ''; el.className = ''; el.style.display = 'none';
 }
 function esc(s) {
   return String(s)
-    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
-    .replace(/"/g,"&quot;");
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;');
 }
 
-init();
+boot();
 </script>
 </body>
 </html>"""

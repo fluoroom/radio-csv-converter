@@ -35,8 +35,7 @@ from radios.base import (
     FieldDef, CanonicalChannel, RadioFormat,
     parse_freq_mhz, format_freq_mhz,
     parse_ctcss_ftm, format_ctcss_ftm,
-    parse_bandwidth_ftm, format_bandwidth_ftm,
-    clamp_bandwidth,
+    format_bandwidth_ftm,
     POWER_FTM_TO_STD, POWER_STD_TO_FTM,
     nearest_ctcss,
 )
@@ -73,7 +72,7 @@ class FTM150Format(RadioFormat):
                  choices=["OFF", "ON"]),
         FieldDef("scan",        "Add to scan list",                 "scan",         "YES",
                  choices=["YES", "NO"]),
-        FieldDef("step",        "Frequency step / bandwidth hint",  "bandwidth_hz", "25.0KHz",
+        FieldDef("step",        "Frequency tuning step",            "extras.step",  "25.0KHz",
                  choices=["5.0KHz", "10.0KHz", "12.5KHz", "25.0KHz", "50.0KHz", "100.0KHz"]),
         FieldDef("narrow_fm",   "Narrow FM (NFM) flag",            "extras.narrow_fm", "OFF",
                  choices=["OFF", "ON"]),
@@ -161,8 +160,9 @@ class FTM150Format(RadioFormat):
             ctcss_tx = ctcss_rx = 0.0
             dcs_tx = dcs_rx = 0
 
-        bw_raw = parse_bandwidth_ftm(row.get("step", "25.0KHz"))
-        bw = clamp_bandwidth(bw_raw)
+        narrow = (row.get("mode", "FM").upper() == "NFM"
+                  or row.get("narrow_fm", "OFF").upper() == "ON")
+        bw = 12500 if narrow else 25000
 
         power = POWER_FTM_TO_STD.get(row.get("power", "HIGH").upper(), "H")
 
