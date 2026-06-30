@@ -5,8 +5,7 @@ Web UI for the radio CSV converter.
 Usage:
   python3 webui.py [--port 7373] [--no-browser]
 
-No file paths needed — files are uploaded from the browser and
-converted output is downloaded directly as CSV file(s).
+Files are uploaded from the browser; output is downloaded directly.
 """
 from __future__ import annotations
 import sys
@@ -28,16 +27,32 @@ from radios.base import RadioFormat
 # ── Global state ──────────────────────────────────────────────────────────────
 
 _state: Dict = {
+    # source / conversion
     "src_fmt":       None,
     "dst_fmt":       None,
     "src_filenames": [],
     "src_channels":  [],
     "src_sample":    {},
     "loaded":        False,
+    # defaults (optional reference file for N76-exclusive field fill-in)
+    "def_channels":  [],
+    "def_filename":  "",
+    "def_fmt_id":    "",
+    "def_loaded":    False,
 }
 
+# Fields NOT overridden from the defaults file (come from the primary source)
+_DEFAULTS_SKIP = frozenset({
+    "title", "rx_freq", "tx_freq",
+    "tx_sub_audio", "rx_sub_audio", "tx_power",
+})
 
-# ── API helpers ───────────────────────────────────────────────────────────────
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
 
 def _fmt_info(cls) -> Dict:
     return {
@@ -51,6 +66,49 @@ def _fmt_info(cls) -> Dict:
         ],
     }
 
+
+def _parse_uploaded(fmt_cls, files: List[Dict]) -> List[Dict]:
+    """Write base64-encoded uploaded files to a temp dir, parse, clean up."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        paths = []
+        for f in files:
+            fp = os.path.join(tmpdir, f["name"])
+            with open(fp, "wb") as fh:
+                fh.write(base64.b64decode(f["content_b64"]))
+            paths.append(fp)
+        if fmt_cls.MULTI_FILE and len(paths) > 1:
+            return fmt_cls.parse_groups(paths)
+        return fmt_cls.parse(paths[0])
+
+
+def apply_defaults(dst_channels: List[Dict], def_channels: List[Dict]) -> List[Dict]:
+    """
+    For each destination channel, look up a matching defaults channel by
+    (title, rx_freq). When found, copy all fields except core identity/freq
+    fields — filling in format-exclusive options (pre_de_emph, mute, bclo, etc.).
+    """
+    lookup: Dict = {}
+    for ch in def_channels:
+        if not ch.get("_empty"):
+            key = (ch.get("title", "").strip().lower(),
+                   ch.get("rx_freq", "").strip())
+            lookup[key] = ch
+
+    result = []
+    for ch in dst_channels:
+        if not ch.get("_empty"):
+            key = (ch.get("title", "").strip().lower(),
+                   ch.get("rx_freq", "").strip())
+            if key in lookup:
+                ch = dict(ch)
+                for field, val in lookup[key].items():
+                    if field not in _DEFAULTS_SKIP and not field.startswith("_"):
+                        ch[field] = val
+        result.append(ch)
+    return result
+
+
+# ── API ───────────────────────────────────────────────────────────────────────
 
 def get_formats() -> List[Dict]:
     return [
@@ -71,14 +129,12 @@ def get_info() -> Dict:
         "src_active":    active,
         "src_filenames": _state["src_filenames"],
         "src_sample":    _state["src_sample"],
+        "def_loaded":    _state["def_loaded"],
+        "def_filename":  _state["def_filename"],
     }
 
 
 def api_load(data: Dict) -> Dict:
-    """
-    Body: { src_id, dst_id, files: [{name, content_b64}] }
-    Writes uploaded content to temp files, parses, then cleans up.
-    """
     src_id = data.get("src_id", "").strip()
     dst_id = data.get("dst_id", "").strip()
     files  = data.get("files", [])
@@ -93,19 +149,10 @@ def api_load(data: Dict) -> Dict:
     src_fmt = radios.REGISTRY[src_id]
     dst_fmt = radios.REGISTRY[dst_id]
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_paths = []
-        for f in files:
-            raw = base64.b64decode(f["content_b64"])
-            fp  = os.path.join(tmpdir, f["name"])
-            with open(fp, "wb") as fh:
-                fh.write(raw)
-            tmp_paths.append(fp)
-
-        if src_fmt.MULTI_FILE and len(tmp_paths) > 1:
-            channels = src_fmt.parse_groups(tmp_paths)
-        else:
-            channels = src_fmt.parse(tmp_paths[0])
+    try:
+        channels = _parse_uploaded(src_fmt, files)
+    except Exception as e:
+        return {"ok": False, "error": f"Parse error: {e}"}
 
     sample: Dict = {}
     for ch in channels:
@@ -120,8 +167,40 @@ def api_load(data: Dict) -> Dict:
         "src_channels":  channels,
         "src_sample":    sample,
         "loaded":        True,
+        # clear any previously loaded defaults when source changes
+        "def_channels":  [],
+        "def_filename":  "",
+        "def_fmt_id":    "",
+        "def_loaded":    False,
     })
     return {"ok": True, **get_info()}
+
+
+def api_load_defaults(data: Dict) -> Dict:
+    """
+    Load a reference file (same format as destination) used to fill in
+    format-exclusive fields for channels matched by name + frequency.
+    """
+    if not _state["loaded"]:
+        return {"ok": False, "error": "Load source file first."}
+    files = data.get("files", [])
+    if not files:
+        return {"ok": False, "error": "No file provided."}
+
+    dst_fmt = _state["dst_fmt"]
+    try:
+        channels = _parse_uploaded(dst_fmt, [files[0]])
+    except Exception as e:
+        return {"ok": False, "error": f"Parse error: {e}"}
+
+    active = sum(1 for c in channels if not c.get("_empty"))
+    _state.update({
+        "def_channels": channels,
+        "def_filename": files[0]["name"],
+        "def_fmt_id":   dst_fmt.FORMAT_ID,
+        "def_loaded":   True,
+    })
+    return {"ok": True, "active": active, "filename": files[0]["name"]}
 
 
 def api_preview(data: Dict) -> Dict:
@@ -149,8 +228,10 @@ def api_preview(data: Dict) -> Dict:
 
 def api_convert(data: Dict) -> Dict:
     """
-    Converts and returns file content as base64 for browser download.
-    Response: { ok, active, files: [{name, content_b64}] }
+    Convert and return file content as base64 for browser download.
+    For MULTI_FILE destinations (vrn76), returns both grouped files
+    and a single merged file.
+    Response: { ok, active, files: [{name, content_b64}], merged?: {name, content_b64} }
     """
     if not _state["loaded"]:
         return {"ok": False, "error": "No file loaded."}
@@ -167,33 +248,49 @@ def api_convert(data: Dict) -> Dict:
     dst_fmt = _state["dst_fmt"]
     dst_channels = convert_channels(_state["src_channels"], src_fmt, dst_fmt,
                                     forces, field_remap, ch_range)
-    active = sum(1 for c in dst_channels if not c.get("_empty"))
 
-    # Derive output filename stem from first input file
+    # Apply defaults if loaded and format matches
+    if (_state["def_loaded"] and
+            _state["def_fmt_id"] == dst_fmt.FORMAT_ID and
+            _state["def_channels"]):
+        dst_channels = apply_defaults(dst_channels, _state["def_channels"])
+
+    active   = sum(1 for c in dst_channels if not c.get("_empty"))
     src_stem = Path(_state["src_filenames"][0]).stem if _state["src_filenames"] else "output"
     dst_id   = dst_fmt.FORMAT_ID
 
     out_files: List[Dict] = []
+    out_merged: Optional[Dict] = None
+
     with tempfile.TemporaryDirectory() as tmpdir:
         if dst_fmt.MULTI_FILE:
             pattern = os.path.join(tmpdir, "group_{}.csv")
             written = dst_fmt.serialize_groups(dst_channels, pattern)
             for fp in written:
-                with open(fp, "rb") as fh:
+                with open(fp, "rb") as f:
                     out_files.append({
-                        "name":        os.path.basename(fp),
-                        "content_b64": base64.b64encode(fh.read()).decode(),
+                        "name": os.path.basename(fp),
+                        "content_b64": _b64e(f.read()),
                     })
+            # Also produce a single merged file
+            merged_name = f"{src_stem}_{dst_id}_merged.csv"
+            merged_fp   = os.path.join(tmpdir, merged_name)
+            dst_fmt.serialize_merged(dst_channels, merged_fp)
+            with open(merged_fp, "rb") as f:
+                out_merged = {"name": merged_name, "content_b64": _b64e(f.read())}
         else:
             fp = os.path.join(tmpdir, f"{src_stem}_{dst_id}.csv")
             dst_fmt.serialize(dst_channels, fp)
-            with open(fp, "rb") as fh:
+            with open(fp, "rb") as f:
                 out_files.append({
-                    "name":        os.path.basename(fp),
-                    "content_b64": base64.b64encode(fh.read()).decode(),
+                    "name": os.path.basename(fp),
+                    "content_b64": _b64e(f.read()),
                 })
 
-    return {"ok": True, "active": active, "files": out_files}
+    result: Dict = {"ok": True, "active": active, "files": out_files}
+    if out_merged:
+        result["merged"] = out_merged
+    return result
 
 
 # ── HTTP server ───────────────────────────────────────────────────────────────
@@ -234,9 +331,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             body = self._read_json()
-            if   self.path == "/api/load":    self._send_json(api_load(body))
-            elif self.path == "/api/preview": self._send_json(api_preview(body))
-            elif self.path == "/api/convert": self._send_json(api_convert(body))
+            if   self.path == "/api/load":          self._send_json(api_load(body))
+            elif self.path == "/api/load-defaults": self._send_json(api_load_defaults(body))
+            elif self.path == "/api/preview":       self._send_json(api_preview(body))
+            elif self.path == "/api/convert":       self._send_json(api_convert(body))
             else: self.send_error(404)
         except Exception as e:
             import traceback
@@ -290,6 +388,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   --green:   #16a34a;
   --warn:    #d97706;
   --purple:  #7c3aed;
+  --red:     #dc2626;
   --text:    #1a1d23;
   --muted:   #6b7280;
   --mono:    "JetBrains Mono","Fira Code","Consolas",monospace;
@@ -328,6 +427,7 @@ header h1 { font-size:16px; font-weight:700; letter-spacing:-.3px; flex-shrink:0
 .btn-success { background:var(--green);  color:#fff; }
 .btn-outline { background:transparent; border:1.5px solid var(--border); color:var(--text); }
 .btn-outline:hover { background:var(--bg); }
+.btn-sm { padding:4px 10px; font-size:12px; }
 
 /* ── Setup ── */
 #setup-section {
@@ -355,7 +455,6 @@ header h1 { font-size:16px; font-weight:700; letter-spacing:-.3px; flex-shrink:0
 .s-field { margin-bottom:18px; }
 .s-hint  { font-size:11px; color:var(--muted); margin-top:4px; min-height:14px; }
 
-/* File drop zone */
 .dropzone {
   border:2px dashed var(--border); border-radius:8px; padding:20px 16px;
   text-align:center; cursor:pointer; transition:border-color .15s, background .15s;
@@ -371,10 +470,7 @@ header h1 { font-size:16px; font-weight:700; letter-spacing:-.3px; flex-shrink:0
 .dz-files { margin-top:10px; font-size:12px; font-family:var(--mono); color:var(--text); }
 .dz-file  { display:inline-block; background:#eff6ff; color:#1d4ed8; border-radius:4px; padding:2px 7px; margin:2px; }
 
-.s-err {
-  background:#fee2e2; color:#991b1b; border-radius:7px;
-  padding:9px 14px; font-size:13px; margin-bottom:16px;
-}
+.s-err { background:#fee2e2; color:#991b1b; border-radius:7px; padding:9px 14px; font-size:13px; margin-bottom:16px; }
 .hidden { display:none !important; }
 
 /* ── Main grid ── */
@@ -402,6 +498,28 @@ main {
   font-size:13px; font-family:var(--mono); background:var(--surface); color:var(--text); height:32px;
 }
 .opt-inp:focus { outline:none; border-color:var(--accent); }
+
+/* Defaults file picker */
+.def-pick {
+  display:inline-flex; align-items:center; gap:8px;
+}
+.def-pick label {
+  display:inline-flex; align-items:center; gap:5px;
+  padding:4px 10px; border-radius:6px; border:1.5px solid var(--border);
+  font-size:12px; font-weight:500; cursor:pointer; color:var(--text);
+  background:var(--surface);
+}
+.def-pick label:hover { background:var(--bg); }
+.def-pick input[type=file] { display:none; }
+#def-status { font-size:12px; color:var(--muted); }
+
+/* Download bar */
+#dl-bar {
+  grid-column:1/-1; background:var(--surface); border:1px solid var(--border);
+  border-radius:var(--radius); padding:12px 18px;
+  display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+}
+#dl-bar .dl-label { font-size:12px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; flex-shrink:0; }
 
 /* Source panel */
 #src-panel { align-self:start; position:sticky; top:66px; max-height:calc(100vh - 80px); overflow-y:auto; }
@@ -499,7 +617,7 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
   <div class="spacer"></div>
   <button id="hdr-change"  class="btn btn-outline hidden" style="font-size:12px" onclick="enterSetupMode()">← Change</button>
   <button id="hdr-preview" class="btn btn-outline hidden" style="margin-right:6px" onclick="doPreview()">🔍 Preview</button>
-  <button id="hdr-convert" class="btn btn-success hidden" onclick="doConvert()">⬇ Convert &amp; Download</button>
+  <button id="hdr-convert" class="btn btn-success hidden" onclick="doConvert()">⬇ Convert</button>
 </header>
 
 <!-- ── Setup ── -->
@@ -515,7 +633,7 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
       <div class="setup-arrow">→</div>
       <div class="s-grp">
         <span class="s-lbl">Destination format</span>
-        <select id="setup-dst" class="s-sel" onchange="onDstChange()"></select>
+        <select id="setup-dst" class="s-sel"></select>
       </div>
     </div>
 
@@ -528,9 +646,7 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
         <input type="file" id="file-input" multiple accept=".csv"
                onchange="handleFileSelect(this.files)">
         <div class="dz-icon">📂</div>
-        <div class="dz-label">
-          <strong>Click to browse</strong> or drag &amp; drop CSV file(s)
-        </div>
+        <div class="dz-label"><strong>Click to browse</strong> or drag &amp; drop CSV file(s)</div>
         <div id="dz-files" class="dz-files"></div>
       </div>
       <div id="input-hint" class="s-hint"></div>
@@ -547,6 +663,7 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
 <!-- ── Conversion view ── -->
 <main id="main-section" style="display:none">
 
+  <!-- Options bar -->
   <div class="opt-bar">
     <div class="opt-grp">
       <span class="opt-lbl">Channel range</span>
@@ -556,9 +673,21 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
       <span class="opt-lbl">Preview rows</span>
       <input class="opt-inp" id="o-limit" type="number" value="8" min="1" max="200" style="width:70px">
     </div>
+    <!-- Defaults file picker: shown when dst is multi_file (vrn76) -->
+    <div class="opt-grp" id="def-opt" style="display:none">
+      <span class="opt-lbl">Defaults file <span style="font-weight:400;text-transform:none;letter-spacing:0">(optional — fills N76-exclusive fields by name+freq match)</span></span>
+      <div class="def-pick">
+        <label>
+          📎 Pick defaults file
+          <input type="file" accept=".csv" onchange="loadDefaults(this.files[0])">
+        </label>
+        <span id="def-status">none loaded</span>
+      </div>
+    </div>
     <button class="btn btn-outline" style="height:32px;align-self:flex-end;font-size:12px" onclick="resetAll()">↺ Reset mapping</button>
   </div>
 
+  <!-- Source sidebar -->
   <div id="src-panel" class="card">
     <div class="card-head">
       Source fields
@@ -567,6 +696,7 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
     <div id="src-list"></div>
   </div>
 
+  <!-- Mapping table -->
   <div class="card">
     <div class="card-head">
       Destination field mapping
@@ -590,8 +720,15 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
     </div>
   </div>
 
+  <!-- Status -->
   <div id="status"></div>
 
+  <!-- Download bar (appears after successful conversion) -->
+  <div id="dl-bar" class="hidden">
+    <!-- populated by JS -->
+  </div>
+
+  <!-- Preview -->
   <div id="prev-section" class="card">
     <div class="card-head">
       Preview
@@ -609,11 +746,12 @@ table.pt { width:100%; border-collapse:collapse; font-size:12px; font-family:var
 
 <script>
 // ── State ─────────────────────────────────────────────────────────────────
-let FORMATS   = [];
-let INFO      = null;
-let srcF      = [], dstF = [];
-let fstate    = {};
-let loadedFiles = [];   // File objects selected by user
+let FORMATS          = [];
+let INFO             = null;
+let srcF             = [], dstF = [];
+let fstate           = {};
+let loadedFiles      = [];
+let lastConvertResult = null;
 
 // ── Boot ──────────────────────────────────────────────────────────────────
 async function boot() {
@@ -628,19 +766,16 @@ function populateFormatSelects() {
   document.getElementById('setup-dst').innerHTML = opts;
   if (FORMATS.length >= 2) document.getElementById('setup-dst').selectedIndex = 1;
   onSrcChange();
-  onDstChange();
 }
 
 function onSrcChange() {
   const id  = document.getElementById('setup-src').value;
   const fmt = FORMATS.find(f => f.id === id);
   document.getElementById('input-hint').textContent = fmt?.multi_file
-    ? 'Multi-file format — select all group files at once.'
+    ? 'Multi-file format — select all group files at once (or one merged file).'
     : '';
-  // reset file selection when format changes
   clearFiles();
 }
-function onDstChange() { /* nothing needed */ }
 
 // ── File picker / drag-drop ───────────────────────────────────────────────
 function handleDrop(ev) {
@@ -656,21 +791,16 @@ function handleFileSelect(files) {
 
 function clearFiles() {
   loadedFiles = [];
-  document.getElementById('file-input').value = '';
+  const fi = document.getElementById('file-input');
+  if (fi) fi.value = '';
   renderFileList();
 }
 
 function renderFileList() {
   const el  = document.getElementById('dz-files');
   const btn = document.getElementById('load-btn');
-  if (!loadedFiles.length) {
-    el.innerHTML = '';
-    btn.disabled = true;
-    return;
-  }
-  el.innerHTML = loadedFiles.map(f =>
-    `<span class="dz-file">${esc(f.name)}</span>`
-  ).join('');
+  if (!loadedFiles.length) { el.innerHTML = ''; btn.disabled = true; return; }
+  el.innerHTML = loadedFiles.map(f => `<span class="dz-file">${esc(f.name)}</span>`).join('');
   btn.disabled = false;
 }
 
@@ -678,30 +808,22 @@ function renderFileList() {
 async function doLoad() {
   if (!loadedFiles.length) { setSetupErr('Please select at least one CSV file.'); return; }
   setSetupErr('');
-
   const btn = document.getElementById('load-btn');
-  btn.disabled    = true;
-  btn.textContent = 'Loading…';
-
+  btn.disabled = true; btn.textContent = 'Loading…';
   try {
     const filesData = await Promise.all(loadedFiles.map(async f => ({
-      name:        f.name,
-      content_b64: arrayBufToB64(await f.arrayBuffer()),
+      name: f.name, content_b64: arrayBufToB64(await f.arrayBuffer()),
     })));
-
     const src_id = document.getElementById('setup-src').value;
     const dst_id = document.getElementById('setup-dst').value;
     const res    = await post('/api/load', { src_id, dst_id, files: filesData });
-
     if (!res.ok) { setSetupErr(res.error); return; }
     enterConversionMode(res);
   } finally {
-    btn.disabled    = false;
-    btn.textContent = 'Load & Configure →';
+    btn.disabled = false; btn.textContent = 'Load & Configure →';
   }
 }
 
-// ── Setup helpers ─────────────────────────────────────────────────────────
 function setSetupErr(msg) {
   const el = document.getElementById('setup-err');
   el.textContent = msg;
@@ -714,6 +836,7 @@ function enterSetupMode() {
   ['hdr-src','hdr-arr','hdr-dst','hdr-info','hdr-change','hdr-preview','hdr-convert']
     .forEach(id => document.getElementById(id).classList.add('hidden'));
   setSetupErr('');
+  hideDlBar();
 }
 
 // ── Conversion view ───────────────────────────────────────────────────────
@@ -730,13 +853,37 @@ function enterConversionMode(info) {
   ['hdr-src','hdr-arr','hdr-dst','hdr-info','hdr-change','hdr-preview','hdr-convert']
     .forEach(id => document.getElementById(id).classList.remove('hidden'));
 
+  // Show defaults picker only for multi-file destinations
+  document.getElementById('def-opt').style.display = info.dst.multi_file ? 'flex' : 'none';
+  document.getElementById('def-status').textContent = 'none loaded';
+  document.getElementById('def-status').style.color = 'var(--muted)';
+
   buildSourcePanel();
   buildMappingTable();
+  hideDlBar();
 
   document.getElementById('setup-section').style.display = 'none';
   document.getElementById('main-section').style.display  = 'grid';
 
   doPreview();
+}
+
+// ── Defaults file ─────────────────────────────────────────────────────────
+async function loadDefaults(file) {
+  if (!file) return;
+  const el = document.getElementById('def-status');
+  el.textContent = 'Loading…'; el.style.color = 'var(--muted)';
+  const content_b64 = arrayBufToB64(await file.arrayBuffer());
+  const res = await post('/api/load-defaults', {
+    files: [{ name: file.name, content_b64 }],
+  });
+  if (res.ok) {
+    el.textContent = `✔ ${res.active} channels from ${esc(res.filename)}`;
+    el.style.color = 'var(--green)';
+  } else {
+    el.textContent = `✖ ${res.error}`;
+    el.style.color = 'var(--red)';
+  }
 }
 
 // ── Source sidebar ────────────────────────────────────────────────────────
@@ -805,18 +952,15 @@ function setMode(name, mode) {
   const f = dstF.find(x => x.name === name);
   const hasChoices = f && f.choices && f.choices.length > 0;
   fstate[name].mode = mode;
-
-  ['auto','force','mapfrom'].forEach(m => {
-    document.getElementById(`t-${name}-${m}`)?.classList.toggle('on', m === mode);
-  });
-
+  ['auto','force','mapfrom'].forEach(m =>
+    document.getElementById(`t-${name}-${m}`)?.classList.toggle('on', m === mode)
+  );
   const fi = document.getElementById(`fi-${name}`);
   const fc = document.getElementById(`fc-${name}`);
   const ms = document.getElementById(`ms-${name}`);
   if (fi) fi.classList.toggle('hidden', mode !== 'force' || hasChoices);
   if (fc) fc.classList.toggle('hidden', mode !== 'force' || !hasChoices);
   if (ms) ms.classList.toggle('hidden', mode !== 'mapfrom');
-
   const dot = document.getElementById(`dot-${name}`);
   dot.className = 'dot ' + (mode==='force' ? 'force' : mode==='mapfrom' ? 'mapfrom' : 'auto');
 }
@@ -840,8 +984,7 @@ function collect() {
     if (st.mode==='mapfrom' && st.mapfrom) remap[name]  = st.mapfrom;
   }
   return {
-    forces,
-    field_remap: remap,
+    forces, field_remap: remap,
     range: document.getElementById('o-range').value.trim(),
     limit: parseInt(document.getElementById('o-limit').value) || 8,
   };
@@ -862,59 +1005,99 @@ function renderPreview(fields, rows, forces, remap) {
     '<tr>' + fields.map(f => `<th>${f}</th>`).join('') + '</tr>';
   document.getElementById('pt-body').innerHTML = rows.map(row =>
     '<tr>' + fields.map(f => {
-      const v   = row[f];
-      const emp = v==='' || v===undefined || v===null;
+      const v = row[f]; const emp = v==='' || v===undefined || v===null;
       const cls = emp ? 'em' : forces[f]!==undefined ? 'frc' : remap[f]!==undefined ? 'map' : '';
       return `<td class="${cls}">${emp ? '—' : esc(String(v))}</td>`;
     }).join('') + '</tr>'
   ).join('');
 }
 
-// ── Convert & Download ────────────────────────────────────────────────────
+// ── Convert ───────────────────────────────────────────────────────────────
 async function doConvert() {
   const btn = document.getElementById('hdr-convert');
   btn.innerHTML = `<span class="spin"></span> Converting…`;
   btn.disabled  = true;
-  clearStatus();
+  clearStatus(); hideDlBar();
   try {
     const res = await post('/api/convert', collect());
     if (!res.ok) { showStatus('✖ ' + res.error, 'error'); return; }
-
-    // Trigger one browser download per file, staggered slightly
-    res.files.forEach((f, i) => {
-      setTimeout(() => triggerDownload(f.name, f.content_b64), i * 250);
-    });
-
-    const n = res.files.length;
-    showStatus(
-      `✔ ${res.active} active channels — downloading ${n} file${n>1?'s':''}: ` +
-      res.files.map(f => f.name).join(', '),
-      'ok'
-    );
+    lastConvertResult = res;
+    showConvertResult(res);
     doPreview();
   } finally {
-    btn.innerHTML = '⬇ Convert &amp; Download';
+    btn.innerHTML = '⬇ Convert';
     btn.disabled  = false;
   }
 }
 
+function showConvertResult(res) {
+  const isMulti = INFO.dst.multi_file && res.merged;
+
+  if (!isMulti) {
+    // Single file — auto-download immediately
+    res.files.forEach((f, i) =>
+      setTimeout(() => triggerDownload(f.name, f.content_b64), i * 250)
+    );
+    showStatus(`✔ ${res.active} active channels — downloading ${res.files[0].name}`, 'ok');
+    return;
+  }
+
+  // Multi-file (vrn76): show download buttons
+  showStatus(`✔ ${res.active} active channels converted.`, 'ok');
+
+  const groupBtns = res.files.map(f =>
+    `<button class="btn btn-outline btn-sm" onclick="dlGroup('${f.name}')">⬇ ${esc(f.name)}</button>`
+  ).join('');
+
+  const bar = document.getElementById('dl-bar');
+  bar.innerHTML = `
+    <span class="dl-label">Groups</span>
+    <button class="btn btn-success btn-sm" onclick="dlAllGroups()">⬇ All groups (${res.files.length} files)</button>
+    ${groupBtns}
+    <span class="dl-label" style="margin-left:8px">Merged</span>
+    <button class="btn btn-outline btn-sm" onclick="dlMerged()">⬇ ${esc(res.merged.name)}</button>
+  `;
+  bar.classList.remove('hidden');
+}
+
+function dlAllGroups() {
+  if (!lastConvertResult?.files) return;
+  lastConvertResult.files.forEach((f, i) =>
+    setTimeout(() => triggerDownload(f.name, f.content_b64), i * 250)
+  );
+}
+
+function dlGroup(name) {
+  const f = lastConvertResult?.files?.find(x => x.name === name);
+  if (f) triggerDownload(f.name, f.content_b64);
+}
+
+function dlMerged() {
+  const m = lastConvertResult?.merged;
+  if (m) triggerDownload(m.name, m.content_b64);
+}
+
+function hideDlBar() {
+  const bar = document.getElementById('dl-bar');
+  bar.classList.add('hidden');
+  bar.innerHTML = '';
+  lastConvertResult = null;
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
 function triggerDownload(name, content_b64) {
   const bytes = Uint8Array.from(atob(content_b64), c => c.charCodeAt(0));
   const blob  = new Blob([bytes], { type: 'text/csv;charset=utf-8' });
   const url   = URL.createObjectURL(blob);
   const a     = document.createElement('a');
   a.href = url; a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────
 function arrayBufToB64(buf) {
   const bytes = new Uint8Array(buf);
   let s = '';
-  // chunk to avoid stack overflow on large arrays
   for (let i = 0; i < bytes.length; i += 8192)
     s += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return btoa(s);

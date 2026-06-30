@@ -307,36 +307,58 @@ class VRN76Format(RadioFormat):
     # ── Serialization ─────────────────────────────────────────────────────────
 
     @classmethod
+    def _write_csv(cls, channels: List[Dict], fh) -> None:
+        """Write channel rows to an open file handle (header must be written first)."""
+        for ch in channels:
+            if ch.get("_empty"):
+                fh.write("\n")
+            else:
+                fh.write(",".join([
+                    ch.get("title",        ""),
+                    ch.get("tx_freq",      "0"),
+                    ch.get("rx_freq",      "0"),
+                    ch.get("tx_sub_audio", "0"),
+                    ch.get("rx_sub_audio", "0"),
+                    ch.get("tx_power",     "H"),
+                    ch.get("bandwidth",    "25000"),
+                    ch.get("scan",         "1"),
+                    ch.get("talk_around",  "0"),
+                    ch.get("pre_de_emph",  "0"),
+                    ch.get("sign",         "0"),
+                    ch.get("tx_dis",       "0"),
+                    ch.get("mute",         "0"),   # no bclo in 15-col output
+                    ch.get("rx_modulation","0"),
+                    ch.get("tx_modulation","0"),
+                ]) + "\n")
+
+    @classmethod
     def serialize(cls, channels: List[Dict], filepath: str) -> None:
-        """Write a single group CSV (up to CHANNELS_PER_GROUP channels).
-        Output uses the 15-col real-hardware format (no bclo column)."""
+        """Write a single group CSV (padded/trimmed to CHANNELS_PER_GROUP rows)."""
         result = list(channels[:CHANNELS_PER_GROUP])
         while len(result) < CHANNELS_PER_GROUP:
             result.append(cls.empty_channel(len(result) + 1))
-
         with open(filepath, "w", newline="", encoding="utf-8") as fh:
             fh.write(_HEADER_OUT + "\n")
-            for ch in result:
-                if ch.get("_empty"):
-                    fh.write("\n")
-                else:
-                    fh.write(",".join([
-                        ch["title"],
-                        ch["tx_freq"],
-                        ch["rx_freq"],
-                        ch["tx_sub_audio"],
-                        ch["rx_sub_audio"],
-                        ch["tx_power"],
-                        ch["bandwidth"],
-                        ch["scan"],
-                        ch["talk_around"],
-                        ch["pre_de_emph"],
-                        ch["sign"],
-                        ch["tx_dis"],
-                        ch["mute"],          # no bclo in output
-                        ch["rx_modulation"],
-                        ch["tx_modulation"],
-                    ]) + "\n")
+            cls._write_csv(result, fh)
+
+    @classmethod
+    def serialize_merged(cls, channels: List[Dict], filepath: str) -> None:
+        """Write all channels to a single flat CSV (no group limit).
+        Slots that are pinned APRS copies in groups 2-6 are replaced with empty,
+        since they're navigation duplicates that don't belong in a flat backup."""
+        result = list(channels)
+        ch1 = result[0] if result and not result[0].get("_empty") else None
+        if ch1 is not None:
+            for g in range(1, NUM_GROUPS):
+                slot = g * CHANNELS_PER_GROUP
+                if slot < len(result) and not result[slot].get("_empty"):
+                    s = result[slot]
+                    if (s.get("rx_freq") == ch1.get("rx_freq") and
+                            s.get("title") == ch1.get("title")):
+                        result[slot] = cls.empty_channel(slot + 1)
+        with open(filepath, "w", newline="", encoding="utf-8") as fh:
+            fh.write(_HEADER_OUT + "\n")
+            cls._write_csv(result, fh)
 
     @classmethod
     def serialize_groups(cls, channels: List[Dict], path_pattern: str) -> List[str]:
