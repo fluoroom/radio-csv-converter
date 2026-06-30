@@ -229,6 +229,8 @@ class FTM150Format(RadioFormat):
         power_out = POWER_STD_TO_FTM.get(ch.power, "HIGH")
         scan_out = "YES" if ch.scan else "NO"
         step_out = ch.extras.get("step_raw", format_bandwidth_ftm(ch.bandwidth_hz))
+        narrow = (ch.bandwidth_hz or 25000) <= 12500
+        narrow_fm_out = "ON" if narrow else ch.extras.get("narrow_fm", "OFF")
         mode_out = "AM" if ch.mode == "AM" else "FM"
 
         return {
@@ -249,7 +251,7 @@ class FTM150Format(RadioFormat):
             "favgroup":     ov("favgroup",    ch.extras.get("favgroup", "OFF")),
             "scan":         ov("scan",        scan_out),
             "step":         ov("step",        step_out),
-            "narrow_fm":    ov("narrow_fm",   ch.extras.get("narrow_fm", "OFF")),
+            "narrow_fm":    ov("narrow_fm",   narrow_fm_out),
             "clock_shift":  ov("clock_shift", ch.extras.get("clock_shift", "OFF")),
             "comment":      ov("comment",     ch.extras.get("comment", "")),
             "bank":         "0",

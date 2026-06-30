@@ -3,7 +3,7 @@ Round-trip tests: FTM-150 ↔ VR-N76 conversion must reproduce the original data
 
 Fixtures are restricted to the lossless intersection of both formats:
   - No favgroup / narrow_fm / comment  (FTM-only, silently dropped on N76 side)
-  - step must be "12.5KHz" or "25.0KHz" (narrower steps are clamped to 12500 Hz)
+  - step is FTM-only (tuning knob granularity) and is not preserved through N76
   - clock_shift / talk_around must be OFF/0  (FTM.from_canonical reads
     extras["clock_shift"] rather than canonical.reverse, so the value is lost
     when the canonical originates from VR-N76)
@@ -51,11 +51,12 @@ _N76_FIXTURE = (
     "DCS4,438000000,438000000,23,23,H,25000,0,0,0,0,0,0,0,0\n"
 )
 
-# Fields compared after FTM→N76→FTM (all 19 CSV columns by key name).
+# Fields compared after FTM→N76→FTM.  "step" is FTM-only (tuning knob
+# granularity) and cannot survive a cross-format round-trip through N76.
 _FTM_CMP_FIELDS = [
     "ch_num", "rx_freq", "tx_freq", "offset", "duplex", "mode", "name",
     "tone_mode", "ctcss_tx", "dcs_code", "ctcss_rx", "power", "favgroup",
-    "scan", "step", "narrow_fm", "clock_shift", "comment", "bank",
+    "scan", "narrow_fm", "clock_shift", "comment", "bank",
 ]
 
 # Fields compared after N76→FTM→N76 (15-col output, bclo absent → "0" in both).
