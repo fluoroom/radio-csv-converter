@@ -11,7 +11,7 @@ Features field-level mapping overrides, a channel range filter, live preview, an
 
 ## Stack
 
-Pure HTML/JS — no build step, no server, no dependencies. Single file.
+Pure HTML/JS — no build step, no server, no dependencies.
 
 ## Run
 
