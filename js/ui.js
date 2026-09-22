@@ -119,6 +119,7 @@ function enterConversionMode(info) {
   ['hdr-src','hdr-arr','hdr-dst','hdr-info','hdr-change','hdr-preview','hdr-convert']
     .forEach(id => document.getElementById(id).classList.remove('hidden'));
 
+  document.getElementById('repeat-opt').style.display = info.dst.multi_file ? 'flex' : 'none';
   document.getElementById('def-opt').style.display = info.dst.multi_file ? 'flex' : 'none';
   document.getElementById('def-status').textContent = 'none loaded';
   document.getElementById('def-status').style.color = 'var(--muted)';
@@ -223,8 +224,9 @@ function collect() {
   }
   return {
     forces, remap,
-    range: document.getElementById('o-range').value.trim(),
-    limit: parseInt(document.getElementById('o-limit').value) || 8,
+    range:       document.getElementById('o-range').value.trim(),
+    limit:       parseInt(document.getElementById('o-limit').value) || 8,
+    repeatCount: parseInt(document.getElementById('o-repeat')?.value) || 1,
   };
 }
 
@@ -282,7 +284,7 @@ async function doConvert() {
   btn.disabled = true;
   clearStatus(); hideDlBar();
   try {
-    const { forces, remap, range } = collect();
+    const { forces, remap, range, repeatCount } = collect();
     const channelRange = range ? parseRange(range) : null;
     let dst = convertChannels(srcChannels, srcFmtId, dstFmtId, forces, remap, channelRange);
 
@@ -293,8 +295,8 @@ async function doConvert() {
     const stem = (loadedFiles[0]?.name ?? 'output').replace(/\.csv$/i, '');
 
     if (dstFmtId === 'vrn76') {
-      const groupFiles = vrn76SerializeGroups(dst);
-      const mergedContent = vrn76SerializeMerged(dst);
+      const groupFiles = vrn76SerializeGroups(dst, repeatCount);
+      const mergedContent = vrn76SerializeMerged(dst, repeatCount);
       const mergedName = `${stem}_vrn76_merged.csv`;
       lastResult = {
         active,

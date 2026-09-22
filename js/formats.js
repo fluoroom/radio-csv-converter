@@ -489,18 +489,19 @@ function vrn76SerializeOne(channels) {
   return VRN76_HEADER + '\n' + result.map(vrn76WriteRow).join('\n');
 }
 
-function vrn76SerializeGroups(channels) {
+function vrn76SerializeGroups(channels, repeatCount = 1) {
   const PER = 32, NUM = 6;
-  let ch1 = channels[0] && !channels[0]._empty ? channels[0] : null;
-  if (ch1) ch1 = { ...ch1, pre_de_emph: '1', mute: '1', scan: '0', bclo: '1' };
+  const REPEAT_FLAGS = { pre_de_emph: '1', mute: '1', scan: '0', bclo: '1' };
+  const repeats = Array.from({ length: repeatCount }, (_, i) =>
+    channels[i] && !channels[i]._empty ? { ...channels[i], ...REPEAT_FLAGS } : null
+  );
 
   const files = [];
   for (let g = 0; g < NUM; g++) {
     const group = channels.slice(g * PER, (g + 1) * PER);
     while (group.length < PER) group.push(vrn76Empty(group.length + 1));
-    if (ch1) {
-      if (g === 0) group[0] = ch1;
-      else if (group.slice(1).some(c => !c._empty)) group[0] = ch1;
+    if (g === 0 || group.slice(repeatCount).some(c => !c._empty)) {
+      repeats.forEach((ch, i) => { if (ch) group[i] = ch; });
     }
     if (group.every(c => c._empty)) continue;
     files.push({ name: `group_${g + 1}.csv`, content: vrn76SerializeOne(group), encoding: 'utf-8' });
@@ -508,19 +509,22 @@ function vrn76SerializeGroups(channels) {
   return files;
 }
 
-function vrn76SerializeMerged(channels) {
+function vrn76SerializeMerged(channels, repeatCount = 1) {
   const PER = 32, NUM = 6;
   const result = channels.slice();
-  const ch1 = result[0] && !result[0]._empty ? result[0] : null;
-  if (ch1) {
-    for (let g = 1; g < NUM; g++) {
-      const slot = g * PER;
+  const repeats = Array.from({ length: repeatCount }, (_, i) =>
+    result[i] && !result[i]._empty ? result[i] : null
+  );
+  for (let g = 1; g < NUM; g++) {
+    repeats.forEach((ch, i) => {
+      if (!ch) return;
+      const slot = g * PER + i;
       if (slot < result.length && !result[slot]._empty) {
         const s = result[slot];
-        if (s.rx_freq === ch1.rx_freq && s.title === ch1.title)
+        if (s.rx_freq === ch.rx_freq && s.title === ch.title)
           result[slot] = vrn76Empty(slot + 1);
       }
-    }
+    });
   }
   return VRN76_HEADER + '\n' + result.map(vrn76WriteRow).join('\n');
 }
