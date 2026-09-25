@@ -495,11 +495,22 @@ function vrn76SerializeGroups(channels, repeatCount = 1) {
   const repeats = Array.from({ length: repeatCount }, (_, i) =>
     channels[i] && !channels[i]._empty ? { ...channels[i], ...REPEAT_FLAGS } : null
   );
+  const freeSlots = PER - repeatCount;
 
   const files = [];
+  let cursor = PER;
   for (let g = 0; g < NUM; g++) {
-    const group = channels.slice(g * PER, (g + 1) * PER);
-    while (group.length < PER) group.push(vrn76Empty(group.length + 1));
+    let group;
+    if (g === 0) {
+      group = channels.slice(0, PER);
+      while (group.length < PER) group.push(vrn76Empty(group.length + 1));
+    } else {
+      const src = channels.slice(cursor, cursor + freeSlots);
+      cursor += freeSlots;
+      group = new Array(PER);
+      for (let i = 0; i < repeatCount; i++) group[i] = vrn76Empty(i + 1);
+      for (let i = 0; i < freeSlots; i++) group[repeatCount + i] = src[i] || vrn76Empty(repeatCount + i + 1);
+    }
     if (g === 0 || group.slice(repeatCount).some(c => !c._empty)) {
       repeats.forEach((ch, i) => { if (ch) group[i] = ch; });
     }
