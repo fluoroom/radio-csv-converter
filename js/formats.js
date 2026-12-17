@@ -491,7 +491,7 @@ function vrn76SerializeOne(channels) {
 
 function vrn76SerializeGroups(channels, repeatCount = 1) {
   const PER = 32, NUM = 6;
-  const REPEAT_FLAGS = { pre_de_emph: '1', mute: '1', scan: '0', bclo: '1' };
+  const REPEAT_FLAGS = { pre_de_emph: '0', mute: '1', scan: '0', bclo: '1' };
   const repeats = Array.from({ length: repeatCount }, (_, i) =>
     channels[i] && !channels[i]._empty ? { ...channels[i], ...REPEAT_FLAGS } : null
   );
